@@ -238,6 +238,7 @@ int main( int argc, char ** argv )
 	    printf( "%s: importing certificate succeeded.\n", argv[0]);
 	} else {
 	    fprintf( stderr, "%s: importing certificate failed.\n", argv[0]);
+	    retcode = rc_error_other_error;
 	}
 	pkcs11_close_session( p11Context );
     }

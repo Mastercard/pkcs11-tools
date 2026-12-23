@@ -45,6 +45,7 @@ P11OD=$(p11bin p11od)
 P11CAT=$(p11bin p11cat)
 P11REQ=$(p11bin p11req)
 P11MKCERT=$(p11bin p11mkcert)
+P11IMPORTCERT=$(p11bin p11importcert)
 
 # ---------------------------------------------------------------------------
 # 0. Probe: is PQC available in this build? (OpenSSL >= 3.5 on both sides.)
@@ -132,6 +133,34 @@ if [ "$have_openssl" -eq 1 ]; then
         | grep -qi 'ML-DSA-65' \
         || die "ML-DSA certificate does not advertise ML-DSA-65"
 fi
+
+# Both import paths must reach C_CreateObject for each ML-DSA parameter set.
+for MOCK_P11_PQC_ALG in ML-DSA-44 ML-DSA-65 ML-DSA-87; do
+    export MOCK_P11_PQC_ALG
+    "$P11MKCERT" -i pqcml -d '/CN=mldsa.import' -j \
+        -o "$WORKDIR/import.crt" >"$WORKDIR/mkcert.log" 2>&1 \
+        || die "p11mkcert -j ($MOCK_P11_PQC_ALG) failed: $(cat "$WORKDIR/mkcert.log")"
+    grep -q 'importing certificate succeeded' "$WORKDIR/mkcert.log" \
+        || die "p11mkcert -j ($MOCK_P11_PQC_ALG) did not import the certificate"
+    "$P11IMPORTCERT" -i imported -f "$WORKDIR/import.crt" >"$WORKDIR/import.log" 2>&1 \
+        || die "p11importcert ($MOCK_P11_PQC_ALG) failed: $(cat "$WORKDIR/import.log")"
+    grep -q 'importing certificate succeeded' "$WORKDIR/import.log" \
+        || die "p11importcert ($MOCK_P11_PQC_ALG) did not import the certificate"
+done
+
+if MOCK_P11_FAIL='C_CreateObject@1=CKR_DEVICE_ERROR' \
+    "$P11MKCERT" -i pqcml -d '/CN=mldsa.import' -j \
+    -o "$WORKDIR/import.crt" >"$WORKDIR/mkcert.log" 2>&1; then
+    die "p11mkcert -j returned success after C_CreateObject failed"
+fi
+grep -q 'CKR_DEVICE_ERROR' "$WORKDIR/mkcert.log" \
+    || die "p11mkcert -j did not report the token error"
+if MOCK_P11_FAIL='C_CreateObject@1=CKR_DEVICE_ERROR' \
+    "$P11IMPORTCERT" -i imported -f "$WORKDIR/import.crt" >"$WORKDIR/import.log" 2>&1; then
+    die "p11importcert returned success after C_CreateObject failed"
+fi
+grep -q 'CKR_DEVICE_ERROR' "$WORKDIR/import.log" \
+    || die "p11importcert did not report the token error"
 
 # ---------------------------------------------------------------------------
 # 3. Seeded SLH-DSA key pair: exercises the slh_dsa signing arm of the provider.

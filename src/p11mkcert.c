@@ -446,7 +446,8 @@ int main( int argc, char ** argv )
 		
 		if(import) {
 		    if(!pkcs11_importcert( p11Context, NULL, x509, label, 0)) {
-			fprintf(stderr, "Warning: unable to import the certificate to the PKCS#11 token\n");
+			fprintf(stderr, "Error: unable to import the certificate to the PKCS#11 token\n");
+			retcode = rc_error_other_error;
 		    } else {
 			fprintf(stderr, "importing certificate succeeded.\n");
 		    }

@@ -192,13 +192,20 @@ static CK_ULONG get_X509_serial_number_hex(X509 *hndl, CK_BYTE_PTR *buf) {
 }
 
 
-/*  get_X509_pubkey_sha1: will retrieve RSA public key and compute SHA-1 digest
-			  on modulus, represented as big-endian binary digit,
-			  with no leading 0x00.
-			  This is what IBM JCE provider for PKCS#11 uses for setting CKA_ID.
+/*  get_X509_pubkey_sha1: compute the CKA_ID of a certificate, as a SHA-1 digest
+			  of its public key. The hashed data depends on the key type,
+			  to match the CKA_ID set on the corresponding key pair:
 
-			  for DSA, SHA-1 digest of CKA_PUBKEY is used instead.
+			  - RSA: modulus, big-endian, with no leading 0x00
+			    (as the IBM JCE provider for PKCS#11 does);
+			  - DSA: public key value (CKA_VALUE);
+			  - EC, Ed25519, Ed448: DER-encoded OCTET STRING wrapping
+			    the public key (CKA_EC_POINT);
+			  - ML-DSA: raw public key (CKA_VALUE).
 
+			  On success, *buf receives a buffer allocated with
+			  OPENSSL_malloc() and the digest length is returned.
+			  Returns 0 on failure or for an unsupported key type.
 */
 
 
@@ -215,9 +222,14 @@ static CK_ULONG get_X509_pubkey_sha1(X509 *hndl, CK_BYTE_PTR *buf)
 	return 0;
     }
 
-    switch (EVP_PKEY_base_id(pubkey)) {
-
-    case EVP_PKEY_RSA: {
+    /*
+     * Key types are matched by name with EVP_PKEY_is_a() instead of a switch
+     * on EVP_PKEY_base_id(). Keys implemented only by an OpenSSL 3 provider,
+     * such as ML-DSA, have no legacy numeric identifier: EVP_PKEY_base_id()
+     * returns 0 for them, so a case label could never match. OpenSSL
+     * recommends EVP_PKEY_is_a() for key type checks for that reason.
+     */
+    if (EVP_PKEY_is_a(pubkey, "RSA")) {
 	/* SHA-1 of the modulus (big-endian, no leading 0x00). */
 	BIGNUM *n = NULL;
 	if (pkcs11_pkey_get_bn(pubkey, OSSL_PKEY_PARAM_RSA_N, &n) == 1 && n) {
@@ -235,10 +247,7 @@ static CK_ULONG get_X509_pubkey_sha1(X509 *hndl, CK_BYTE_PTR *buf)
 	    }
 	    BN_free(n);
 	}
-	break;
-    }
-
-    case EVP_PKEY_DSA: {
+    } else if (EVP_PKEY_is_a(pubkey, "DSA")) {
 	/* SHA-1 of CKA_VALUE i.e. of the public key BIGNUM. */
 	BIGNUM *pub = NULL;
 	if (pkcs11_pkey_get_bn(pubkey, OSSL_PKEY_PARAM_PUB_KEY, &pub) == 1 && pub) {
@@ -256,13 +265,9 @@ static CK_ULONG get_X509_pubkey_sha1(X509 *hndl, CK_BYTE_PTR *buf)
 	    }
 	    BN_free(pub);
 	}
-	break;
-    }
-
-    case EVP_PKEY_EC:
-    case EVP_PKEY_ED25519:
-    case EVP_PKEY_ED448:
-    {
+    } else if (EVP_PKEY_is_a(pubkey, "EC") ||
+	       EVP_PKEY_is_a(pubkey, "ED25519") ||
+	       EVP_PKEY_is_a(pubkey, "ED448")) {
  	/* SHA-1 of the DER-encoded ASN1_OCTET_STRING wrapping public key bytes.
 	   Match historical CKA_ID derivation for EC and ED keys. */
 	unsigned char *point = NULL;
@@ -297,12 +302,24 @@ static CK_ULONG get_X509_pubkey_sha1(X509 *hndl, CK_BYTE_PTR *buf)
 	    }
 	    OPENSSL_free(point);
 	}
-	break;
     }
+#if defined(HAVE_PQC_OPENSSL)
+    else if (EVP_PKEY_is_a(pubkey, "ML-DSA-44") ||
+	     EVP_PKEY_is_a(pubkey, "ML-DSA-65") ||
+	     EVP_PKEY_is_a(pubkey, "ML-DSA-87")) {
+	/* SHA-1 of the raw public key, matching CKA_ID set by p11keygen. */
+	unsigned char *value = NULL;
+	size_t value_len = 0;
 
-    default:
-	break;
+	if (pkcs11_pkey_get_octets(pubkey, OSSL_PKEY_PARAM_PUB_KEY,
+				   &value, &value_len) == 1 && value_len > 0) {
+	    unsigned char *out = NULL;
+	    rv = (CK_ULONG)pkcs11_pkey_sha1_to_buf(value, value_len, &out);
+	    *buf = (CK_BYTE_PTR)out;
+	}
+	OPENSSL_free(value);
     }
+#endif
 
     EVP_PKEY_free(pubkey);
     return rv;
@@ -339,7 +356,7 @@ CK_OBJECT_HANDLE pkcs11_importcert( pkcs11Context * p11Context, char *filename, 
     CK_BYTE_PTR subject = NULL;
     CK_BYTE_PTR issuer = NULL;
     CK_BYTE_PTR cert_ber = NULL;
-    CK_BYTE_PTR modulus_hash = NULL;
+    CK_BYTE_PTR pubkey_hash = NULL;
 
     CK_BBOOL ck_false = CK_FALSE;
     CK_BBOOL ck_true = CK_TRUE;
@@ -380,7 +397,7 @@ CK_OBJECT_HANDLE pkcs11_importcert( pkcs11Context * p11Context, char *filename, 
 	CK_ULONG issuer_len;
 	CK_ULONG cert_ber_len;
 	CK_ULONG serial_number_len;
-	CK_ULONG modulus_hash_len;
+	CK_ULONG pubkey_hash_len;
 
 	subject_len = get_X509_subject_der( cert, &subject);
 
@@ -396,13 +413,13 @@ CK_OBJECT_HANDLE pkcs11_importcert( pkcs11Context * p11Context, char *filename, 
 		    serial_number_len = get_X509_serial_number_hex( cert, &serial_number);
 		    if( serial_number_len >0 ) {
 
-			modulus_hash_len = get_X509_pubkey_sha1( cert, &modulus_hash);
-			if( modulus_hash_len >0 ) {
+			pubkey_hash_len = get_X509_pubkey_sha1( cert, &pubkey_hash);
+			if( pubkey_hash_len >0 ) {
 
 			    /* we have everything, let's fill in the template */
 
-			    certTemplate[2].pValue = modulus_hash;
-			    certTemplate[2].ulValueLen = modulus_hash_len;
+			    certTemplate[2].pValue = pubkey_hash;
+			    certTemplate[2].ulValueLen = pubkey_hash_len;
 
 			    certTemplate[5].pValue = subject;
 			    certTemplate[5].ulValueLen = subject_len;
@@ -427,7 +444,9 @@ CK_OBJECT_HANDLE pkcs11_importcert( pkcs11Context * p11Context, char *filename, 
 			    }
 
 			    /* if we are here, we have to free up memory anyway */
-			    free_X509_buf(modulus_hash);
+			    free_X509_buf(pubkey_hash);
+			} else {
+			    fprintf(stderr, "Error: unable to derive certificate CKA_ID from public key\n");
 			}
 			free_X509_buf(serial_number);
 		    }
