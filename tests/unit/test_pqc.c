@@ -17,12 +17,8 @@
  */
 
 /*
- * test_pqc.c: unit tests for the Post-Quantum parameter-set registry
- * (lib/pkcs11_pqc.c). Every function there is pure table lookup / string
- * formatting - no PKCS#11 token, no OpenSSL crypto operation - so the whole
- * file is exercised token-free and runs on every platform that builds the PQC
- * support in (Linux, FreeBSD, macOS, MinGW64). Where PQC is not compiled in
- * (--disable-pqc, or libcrypto < 3.5) the test skips cleanly.
+ * test_pqc.c: token-free tests for the Post-Quantum parameter-set registry
+ * and, when supported by OpenSSL, certificate import.
  */
 
 #include <config.h>
@@ -36,6 +32,76 @@
 #if defined(WITH_PQC)
 
 #include "pkcs11lib.h"
+
+#if defined(HAVE_PQC_OPENSSL)
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+
+static unsigned char expected_id[EVP_MAX_MD_SIZE];
+static unsigned int expected_id_len;
+static int matching_id;
+
+static CK_RV capture_certificate(
+    CK_SESSION_HANDLE session, CK_ATTRIBUTE_PTR attrs, CK_ULONG count,
+    CK_OBJECT_HANDLE_PTR handle)
+{
+    CK_ULONG i;
+    (void)session;
+    matching_id = 0;
+    for (i = 0; i < count; i++) {
+	if (attrs[i].type == CKA_ID && attrs[i].ulValueLen == expected_id_len &&
+	    attrs[i].pValue != NULL &&
+	    memcmp(attrs[i].pValue, expected_id, expected_id_len) == 0) {
+	    matching_id = 1;
+	}
+    }
+    *handle = 1;
+    return CKR_OK;
+}
+
+static void test_mldsa_certificate_id(void)
+{
+    const char *names[] = { "ML-DSA-44", "ML-DSA-65", "ML-DSA-87" };
+    size_t i;
+
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+	EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, names[i]);
+	X509 *cert = X509_new();
+	X509_NAME *subject;
+	unsigned char *pub = NULL;
+	size_t pub_len = 0;
+	pkcs11Context ctx = {0};
+	int ok = 0;
+
+	if (key && cert &&
+	    EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY,
+					   NULL, 0, &pub_len) == 1 &&
+	    (pub = OPENSSL_malloc(pub_len)) != NULL &&
+	    EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY,
+					   pub, pub_len, &pub_len) == 1 &&
+	    EVP_Digest(pub, pub_len, expected_id, &expected_id_len, EVP_sha1(), NULL) == 1 &&
+	    X509_set_version(cert, 2) == 1 &&
+	    ASN1_INTEGER_set(X509_get_serialNumber(cert), 1) == 1 &&
+	    X509_gmtime_adj(X509_getm_notBefore(cert), 0) != NULL &&
+	    X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL &&
+	    (subject = X509_get_subject_name(cert)) != NULL &&
+	    X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+				       (const unsigned char *)"test", -1, -1, 0) == 1 &&
+	    X509_set_issuer_name(cert, subject) == 1 &&
+	    X509_set_pubkey(cert, key) == 1 &&
+	    X509_sign(cert, key, NULL) > 0) {
+	    ctx.FunctionList.C_CreateObject = capture_certificate;
+	    matching_id = 0;
+	    ok = pkcs11_importcert(&ctx, NULL, cert, "test", 0) == 1 && matching_id;
+	}
+	TH_CHECK(ok, names[i]);
+	OPENSSL_free(pub);
+	X509_free(cert);
+	EVP_PKEY_free(key);
+    }
+}
+#endif
 
 /* -k keyword <-> key type, both directions, case-insensitive, error paths. */
 static void test_keytype_keyword(void)
@@ -235,6 +301,9 @@ int main(void)
     TH_RUN(test_paramset_from_selector);
     TH_RUN(test_dispname);
     TH_RUN(test_print_paramsets);
+#if defined(HAVE_PQC_OPENSSL)
+    TH_RUN(test_mldsa_certificate_id);
+#endif
 
     return TH_SUMMARY();
 }

@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 # [Unreleased]
 
+### Fixed
+
+- `p11importcert` and `p11mkcert -j`: ML-DSA (ML-DSA-44, ML-DSA-65, ML-DSA-87) certificates can now be imported. `CKA_ID` is derived as the SHA-1 of the raw public key, matching the value set by `p11keygen` on the key pair. Previously the key type was not recognized and the import failed with a generic error
+- `p11importcert` and `p11mkcert -j`: an import failure now reports why `CKA_ID` could not be derived, and returns a non-zero status instead of success
+- certificate `CKA_ID` derivation now identifies key types with `EVP_PKEY_is_a()` instead of `EVP_PKEY_base_id()`, so that provider-only key types (which have no legacy numeric identifier) are recognized
+
 # [3.1.0] - 2026-08-19
 
 ### Added
